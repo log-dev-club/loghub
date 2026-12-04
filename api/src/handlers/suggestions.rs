@@ -13,8 +13,8 @@ use crate::{
     extract::CurrentUser,
     models::suggestion::{
         CreateSuggestionRequest, DeleteSuggestionRequest, PostTokenRequest, PostTokenResponse,
-        SignedToken, SuggestionDto, SuggestionKeysDto, SuggestionListQuery, UnvoteRequest,
-        VoteResult, VoteTokenRequest, VoteTokenResponse,
+        QueuedResult, SignedToken, SuggestionDto, SuggestionKeysDto, SuggestionListQuery,
+        UnvoteRequest, VoteTokenRequest, VoteTokenResponse,
     },
     services,
     state::AppState,
@@ -61,43 +61,41 @@ pub async fn vote_tokens(
     ))
 }
 
-/// POST /api/suggestions (익명)
+/// POST /api/suggestions (익명) — 202, 다음 정각에 저장
 pub async fn create(
     State(state): State<AppState>,
     Json(req): Json<CreateSuggestionRequest>,
-) -> Result<(StatusCode, Json<SuggestionDto>), AppError> {
-    let created = services::suggestions::create(&state.pool, &req).await?;
-    Ok((StatusCode::CREATED, Json(created)))
+) -> Result<(StatusCode, Json<QueuedResult>), AppError> {
+    let queued = services::suggestions::create(&state.pool, &req).await?;
+    Ok((StatusCode::ACCEPTED, Json(queued)))
 }
 
-/// DELETE /api/suggestions/{id} (익명, 작성자 토큰 필요)
+/// DELETE /api/suggestions/{id} (익명, 작성자 토큰 필요) — 202, 다음 정각에 삭제
 pub async fn delete(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(req): Json<DeleteSuggestionRequest>,
-) -> Result<StatusCode, AppError> {
-    services::suggestions::delete(&state.pool, id, &req).await?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<(StatusCode, Json<QueuedResult>), AppError> {
+    let queued = services::suggestions::delete(&state.pool, id, &req).await?;
+    Ok((StatusCode::ACCEPTED, Json(queued)))
 }
 
-/// PUT /api/suggestions/{id}/vote (익명, 공감 토큰 필요)
+/// PUT /api/suggestions/{id}/vote (익명, 공감 토큰 필요) — 202, 다음 정각에 반영
 pub async fn vote(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(token): Json<SignedToken>,
-) -> Result<Json<VoteResult>, AppError> {
-    Ok(Json(
-        services::suggestions::vote(&state.pool, id, &token).await?,
-    ))
+) -> Result<(StatusCode, Json<QueuedResult>), AppError> {
+    let queued = services::suggestions::vote(&state.pool, id, &token).await?;
+    Ok((StatusCode::ACCEPTED, Json(queued)))
 }
 
-/// DELETE /api/suggestions/{id}/vote (익명, 공감 메시지 필요)
+/// DELETE /api/suggestions/{id}/vote (익명, 공감 메시지 필요) — 202, 다음 정각에 반영
 pub async fn unvote(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(req): Json<UnvoteRequest>,
-) -> Result<Json<VoteResult>, AppError> {
-    Ok(Json(
-        services::suggestions::unvote(&state.pool, id, &req).await?,
-    ))
+) -> Result<(StatusCode, Json<QueuedResult>), AppError> {
+    let queued = services::suggestions::unvote(&state.pool, id, &req).await?;
+    Ok((StatusCode::ACCEPTED, Json(queued)))
 }

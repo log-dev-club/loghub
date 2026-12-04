@@ -14,14 +14,20 @@ import {
   authorTokenHex,
   decorate,
   importRecoveryCode,
+  pendingPosts,
   postTokenCount,
   prefetchVoteTokens,
   preparePost,
+  reconcilePending,
+  recordPendingDelete,
+  recordPendingVote,
   recoveryCode,
   refillPostTokens,
+  updatePendingPost,
   voteMessageHex,
   voteToken,
 } from '../utils/anonSuggestions'
+import type { PendingPost } from '../utils/anonSuggestions'
 import type { Suggestion } from '../types'
 import './SuggestionsPage.css'
 
@@ -29,6 +35,10 @@ const TITLE_MAX = 100
 const CONTENT_MAX = 3000
 
 type View = 'all' | 'mine'
+
+/** 반영 예정 시각을 "오후 4시" 처럼 */
+const publishHour = (publishAt: string) =>
+  new Date(publishAt).toLocaleTimeString('ko-KR', { hour: 'numeric' })
 type Sort = 'votes' | 'latest'
 
 /**
@@ -41,6 +51,7 @@ function SuggestionsPage() {
   const userId = user?.id
 
   const [items, setItems] = useState<Suggestion[] | null>(null)
+  const [pending, setPending] = useState<PendingPost[]>([])
   const [view, setView] = useState<View>('all')
   const [sort, setSort] = useState<Sort>('votes')
   const [error, setError] = useState<string | null>(null)
@@ -57,6 +68,20 @@ function SuggestionsPage() {
     setError(null)
     fetchSuggestions({ sort })
       .then((raw) => {
+        // 반영 시각이 지나도 목록에 없는 내 건의는 서버가 잃어버린 것이므로 같은 토큰으로 다시 보낸다
+        for (const lost of reconcilePending(userId, raw)) {
+          const { title: t, content: c, authorRef, authorDigest, token } = lost
+          createSuggestion({ title: t, content: c, authorRef, authorDigest, token })
+            .then(({ publishAt }) => updatePendingPost(userId, authorRef, publishAt))
+            .catch((err) => {
+              // 409: 토큰이 이미 쓰였다(저장됐거나 대기 중) → 다시 보낼 필요 없음
+              if (err instanceof ApiError && err.status === 409) {
+                updatePendingPost(userId, authorRef, null)
+              }
+            })
+            .finally(() => setPending(pendingPosts(userId)))
+        }
+        setPending(pendingPosts(userId))
         setItems(decorate(userId, raw))
         // 공감할지와 상관없이 모든 건의의 공감 토큰을 미리 받아 둔다
         prefetchVoteTokens(userId, raw).catch(() => {
@@ -93,7 +118,7 @@ function SuggestionsPage() {
           return
         }
         try {
-          await createSuggestion({
+          const { publishAt } = await createSuggestion({
             title,
             content,
             authorRef: prepared.authorRef,
@@ -101,6 +126,10 @@ function SuggestionsPage() {
             token: prepared.token,
           })
           prepared.consume()
+          prepared.remember(title.trim(), content.trim(), publishAt)
+          setNotice(
+            `익명으로 접수됐어요. ${publishHour(publishAt)} 정각에 목록에 올라가요. 올린 시각으로 작성자를 알 수 없도록 정각마다 한꺼번에 올려요.`,
+          )
           break
         } catch (err) {
           if (!(err instanceof ApiError && err.status === 409)) throw err
@@ -110,10 +139,7 @@ function SuggestionsPage() {
       setTitle('')
       setContent('')
       setFormOpen(false)
-      setNotice(
-        '익명으로 올라갔어요. 운영자를 포함해 누구도 작성자를 알 수 없어요. 다른 기기에서 "내 건의" 를 보려면 복구 코드를 옮겨 주세요.',
-      )
-      load()
+      setPending(pendingPosts(userId))
     } catch (err) {
       setError(err instanceof Error ? err.message : '건의를 보내지 못했습니다')
     } finally {
@@ -274,14 +300,33 @@ function SuggestionsPage() {
         </div>
       </div>
 
+      {pending.length > 0 && (
+        <ul className="suggestion-list">
+          {pending.map((p) => (
+            <li key={p.authorRef} className="suggestion-item suggestion-item--pending">
+              <div className="suggestion-item__body">
+                <div className="suggestion-item__meta">
+                  <span className="suggestion-item__mine">내 건의</span>
+                  <span>{publishHour(p.publishAt)} 정각에 올라가요 · 나에게만 보여요</span>
+                </div>
+                <h2 className="suggestion-item__title">{p.title}</h2>
+                <p className="suggestion-item__content">{p.content}</p>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+
       {visible === null ? (
         <p className="suggestions-page__empty">불러오는 중...</p>
       ) : visible.length === 0 ? (
+        pending.length > 0 ? null : (
         <p className="suggestions-page__empty">
           {view === 'mine'
             ? '이 기기에서 쓴 건의가 없어요. 다른 기기에서 썼다면 복구 코드를 옮겨 주세요.'
             : '아직 건의가 없어요. 첫 번째로 의견을 남겨보세요.'}
         </p>
+        )
       ) : (
         <ul className="suggestion-list">
           {visible.map((item) => (
@@ -290,7 +335,10 @@ function SuggestionsPage() {
               userId={user.id}
               item={item}
               onChange={replaceItem}
-              onRemove={removeItem}
+              onRemove={(id, publishAt) => {
+                removeItem(id)
+                setNotice(`${publishHour(publishAt)} 정각에 삭제돼요.`)
+              }}
               onError={setError}
             />
           ))}
@@ -361,7 +409,7 @@ interface ItemProps {
   userId: number
   item: Suggestion
   onChange: (next: Suggestion) => void
-  onRemove: (id: number) => void
+  onRemove: (id: number, publishAt: string) => void
   onError: (message: string) => void
 }
 
@@ -382,9 +430,11 @@ function SuggestionItem({ userId, item, onChange, onRemove, onError }: ItemProps
 
   const toggleVote = () =>
     run(async () => {
+      // 공감·취소는 다음 정각에 한꺼번에 반영된다. 그 전까지는 내 화면에만 먼저 보여 준다
       if (item.voted) {
-        const result = await unvoteSuggestion(item.id, voteMessageHex(userId, item.id))
-        onChange({ ...item, ...result })
+        const { publishAt } = await unvoteSuggestion(item.id, voteMessageHex(userId, item.id))
+        recordPendingVote(userId, item.id, false, publishAt)
+        onChange({ ...item, voted: false, voteCount: Math.max(0, item.voteCount - 1) })
         return
       }
       let token = voteToken(userId, item.id)
@@ -395,14 +445,16 @@ function SuggestionItem({ userId, item, onChange, onRemove, onError }: ItemProps
       if (!token) {
         throw new Error('이 건의의 공감 토큰을 받지 못했어요. 새로고침 후 다시 시도해주세요.')
       }
-      const result = await voteSuggestion(item.id, token)
-      onChange({ ...item, ...result })
+      const { publishAt } = await voteSuggestion(item.id, token)
+      recordPendingVote(userId, item.id, true, publishAt)
+      onChange({ ...item, voted: true, voteCount: item.voteCount + 1 })
     })
 
   const remove = () =>
     run(async () => {
-      await deleteSuggestion(item.id, authorTokenHex(userId, item.authorRef))
-      onRemove(item.id)
+      const { publishAt } = await deleteSuggestion(item.id, authorTokenHex(userId, item.authorRef))
+      recordPendingDelete(userId, item.id, publishAt)
+      onRemove(item.id, publishAt)
     })
 
   return (

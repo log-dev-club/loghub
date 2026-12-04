@@ -14,14 +14,20 @@
 //!   쓴 토큰은 SHA-256 만 남겨 재사용을 막는다.
 //! - 공감 토큰: 건의마다 다른 키. 사람당 건의 하나에 블라인드 값 하나만 서명해 1인 1공감을 지킨다.
 //! - "내 건의"·"내 공감" 판별에 쓰는 비밀 키는 브라우저에만 있다. 서버는 그 키로 만든 값의 해시만 본다.
+//! - 익명 쓰기(작성·삭제·공감·취소)는 바로 저장하지 않고 매시 정각에 순서를 섞어 한꺼번에 저장한다.
+//!   DB 의 저장 순서(트랜잭션 번호)로 이름이 남는 기록과 이어 붙이지 못하게 하기 위해서다 (아래 대기열 참고).
 //! - 작성자 id, 닉네임, IP, 정확한 작성 시각을 DB 에도 로그에도 남기지 않는다.
 //!   이 모듈에서는 tracing 으로 사용자 관련 값이나 건의 내용을 출력하지 않는다.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use blind_rsa_signatures::{
     DefaultRng, Deterministic, KeyPair, PSSZero, PublicKey, SecretKey, Sha384, Signature,
 };
+use rand::seq::SliceRandom;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use time::{Date, OffsetDateTime};
@@ -33,8 +39,8 @@ use crate::{
     models::{
         suggestion::{
             CreateSuggestionRequest, DeleteSuggestionRequest, PostTokenRequest, PostTokenResponse,
-            SignedToken, SuggestionDto, SuggestionKeysDto, SuggestionListQuery, SuggestionRow,
-            UnvoteRequest, VoteResult, VoteTokenRequest, VoteTokenResponse, VoteTokenSigned,
+            QueuedResult, SignedToken, SuggestionDto, SuggestionKeysDto, SuggestionListQuery,
+            SuggestionRow, UnvoteRequest, VoteTokenRequest, VoteTokenResponse, VoteTokenSigned,
         },
         user::UserRow,
     },
@@ -474,7 +480,203 @@ fn to_dto(row: SuggestionRow, vote_tags: Vec<String>) -> Result<SuggestionDto, A
 }
 
 // ---------------------------------------------------------------------------
+// 익명 쓰기 대기열 (매시 정각에 순서를 섞어 한꺼번에 저장)
+// ---------------------------------------------------------------------------
+//
+// 팀원 참고: PostgreSQL 은 행마다 저장한 트랜잭션 번호(xmin)와 저장 순서(ctid, id 순번)를 남긴다.
+// 익명 요청을 받자마자 저장하면 바로 앞뒤의 "이름이 남는 기록"(토큰 발급, 댓글, 로그인 등)과 순서가
+// 붙어서, 운영자가 DB 만 보고 작성자·공감자를 알아낼 수 있다 (예: mina 토큰 발급 → 건의 저장 → mina
+// 공감 토큰 발급이 연속된 트랜잭션 번호로 남는다). 그래서 익명 쓰기는 검증만 하고 메모리에 모아 두었다가
+// 매시 정각에 순서를 섞어 한 트랜잭션으로 저장한다. 같은 시간대에 활동한 사람들 사이에서 익명이 된다.
+// 정상 종료(배포·docker stop) 때는 종료 직전에 저장하고, 크래시로 사라진 건의는 작성자 브라우저가 다시 보낸다.
+
+struct PendingPost {
+    title: String,
+    content: String,
+    author_ref: String,
+    author_digest: String,
+    vote_pk_der: Vec<u8>,
+    vote_sk_der: Vec<u8>,
+    token_digest: String,
+}
+
+#[derive(Default)]
+struct PendingQueue {
+    posts: Vec<PendingPost>,
+    /// 대기 중인 건의에 쓴 작성 토큰 (같은 토큰을 저장 전에 두 번 쓰지 못하게)
+    spent: HashSet<String>,
+    /// (건의 id, nullifier) → true 면 공감, false 면 취소. 같은 공감에 대한 마지막 요청만 남긴다
+    votes: HashMap<(i64, String), bool>,
+    deletes: HashSet<i64>,
+}
+
+impl PendingQueue {
+    fn len(&self) -> usize {
+        self.posts.len() + self.votes.len() + self.deletes.len()
+    }
+
+    /// 저장에 실패한 대기열을 되돌린다. 그 사이 들어온 같은 공감 요청이 있으면 새 요청을 남긴다
+    fn restore(&mut self, failed: PendingQueue) {
+        self.posts.extend(failed.posts);
+        self.spent.extend(failed.spent);
+        for (key, voted) in failed.votes {
+            self.votes.entry(key).or_insert(voted);
+        }
+        self.deletes.extend(failed.deletes);
+    }
+}
+
+/// 메모리에 모아 둘 익명 요청 최대 개수 (넘치면 다음 정각까지 받지 않는다)
+const PENDING_MAX: usize = 10_000;
+
+static PENDING: Mutex<Option<PendingQueue>> = Mutex::const_new(None);
+
+/// 다음 정각 (UTC 기준 정각 = 한국 시간 정각)
+fn next_flush_at() -> OffsetDateTime {
+    let now = OffsetDateTime::now_utc();
+    let hour_start = now
+        .replace_minute(0)
+        .and_then(|t| t.replace_second(0))
+        .and_then(|t| t.replace_nanosecond(0))
+        .unwrap_or(now);
+    hour_start + time::Duration::HOUR
+}
+
+fn queued() -> QueuedResult {
+    let publish_at = next_flush_at()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    QueuedResult { publish_at }
+}
+
+fn queue_full() -> AppError {
+    AppError::conflict("지금은 요청이 많아요. 다음 정각 이후에 다시 시도해주세요")
+}
+
+enum FlushOp<'a> {
+    Post(&'a PendingPost),
+    Vote(i64, &'a str, bool),
+    Delete(i64),
+}
+
+/// 대기 중인 익명 쓰기를 순서를 섞어 한 트랜잭션으로 저장한다. 실패하면 대기열에 되돌린다.
+/// 저장한 개수를 돌려준다.
+pub async fn flush_pending(pool: &PgPool) -> Result<usize, AppError> {
+    let taken = {
+        let mut guard = PENDING.lock().await;
+        std::mem::take(guard.get_or_insert_with(PendingQueue::default))
+    };
+    let count = taken.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    match write_shuffled(pool, &taken).await {
+        Ok(()) => Ok(count),
+        Err(e) => {
+            let mut guard = PENDING.lock().await;
+            guard
+                .get_or_insert_with(PendingQueue::default)
+                .restore(taken);
+            Err(e)
+        },
+    }
+}
+
+async fn write_shuffled(pool: &PgPool, queue: &PendingQueue) -> Result<(), AppError> {
+    let mut ops: Vec<FlushOp> = queue
+        .posts
+        .iter()
+        .map(FlushOp::Post)
+        .chain(
+            queue
+                .votes
+                .iter()
+                .map(|((id, nullifier), voted)| FlushOp::Vote(*id, nullifier, *voted)),
+        )
+        .chain(queue.deletes.iter().map(|id| FlushOp::Delete(*id)))
+        .collect();
+    // 받은 순서가 저장 순서(xmin, id)에 남지 않도록 섞는다
+    ops.shuffle(&mut rand::thread_rng());
+
+    let mut tx = pool.begin().await?;
+    for op in ops {
+        match op {
+            FlushOp::Post(post) => {
+                let spent = sqlx::query(
+                    "INSERT INTO suggestion_spent_tokens (token_digest) VALUES ($1) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&post.token_digest)
+                .execute(&mut *tx)
+                .await?;
+                // 크래시 후 다시 보낸 건의가 이미 저장된 경우 등 쓴 토큰이면 건너뛴다
+                if spent.rows_affected() == 0 {
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT INTO suggestions \
+                     (title, content, author_ref, author_digest, vote_pk_der, vote_sk_der) \
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(&post.title)
+                .bind(&post.content)
+                .bind(&post.author_ref)
+                .bind(&post.author_digest)
+                .bind(&post.vote_pk_der)
+                .bind(&post.vote_sk_der)
+                .execute(&mut *tx)
+                .await?;
+            },
+            FlushOp::Vote(id, nullifier, true) => {
+                // 같은 묶음에서 삭제된 건의면 아무것도 넣지 않는다
+                sqlx::query(
+                    "INSERT INTO suggestion_votes (suggestion_id, nullifier) \
+                     SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM suggestions WHERE id = $1) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(id)
+                .bind(nullifier)
+                .execute(&mut *tx)
+                .await?;
+            },
+            FlushOp::Vote(id, nullifier, false) => {
+                sqlx::query(
+                    "DELETE FROM suggestion_votes WHERE suggestion_id = $1 AND nullifier = $2",
+                )
+                .bind(id)
+                .bind(nullifier)
+                .execute(&mut *tx)
+                .await?;
+            },
+            FlushOp::Delete(id) => {
+                sqlx::query("DELETE FROM suggestions WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            },
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 매시 정각마다 대기열을 저장하는 작업을 띄운다 (main 에서 한 번 호출)
+pub fn spawn_hourly_flush(pool: PgPool) {
+    tokio::spawn(async move {
+        loop {
+            let wait = next_flush_at() - OffsetDateTime::now_utc();
+            tokio::time::sleep(std::time::Duration::try_from(wait).unwrap_or_default()).await;
+            if flush_pending(&pool).await.is_err() {
+                // 익명성을 위해 건의 내용·오류 상세는 남기지 않는다. 대기열은 되돌려져 다음 정각에 다시 저장된다
+                tracing::error!("익명 건의 대기열 저장 실패. 다음 정각에 다시 시도합니다");
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
 // 익명 요청 (세션 없음. 이 아래 함수들은 사용자 정보를 받지 않는다)
+// 검증만 바로 하고, 저장은 대기열에 넣어 다음 정각에 한다.
 // ---------------------------------------------------------------------------
 
 /// 작성 토큰을 이번 달 → 지난달 키 순서로 검증한다. 둘 다 아니면(만료·위조) 409
@@ -493,11 +695,11 @@ async fn verify_post_token(pool: &PgPool, token: &SignedToken) -> Result<Vec<u8>
     Err(unusable_post_token())
 }
 
-/// POST /api/suggestions — 작성 토큰으로 멤버임을 증명한다
+/// POST /api/suggestions — 작성 토큰으로 멤버임을 증명한다. 다음 정각에 목록에 올라간다
 pub async fn create(
     pool: &PgPool,
     req: &CreateSuggestionRequest,
-) -> Result<SuggestionDto, AppError> {
+) -> Result<QueuedResult, AppError> {
     let title = required_text(&req.title, TITLE_MAX, "제목")?;
     let content = required_text(&req.content, CONTENT_MAX, "내용")?;
     let author_ref = validate_hex(&req.author_ref, AUTHOR_REF_BYTES, "작성자 값")?;
@@ -505,53 +707,50 @@ pub async fn create(
     let message = verify_post_token(pool, &req.token).await?;
     let token_digest = sha256_hex(&message);
 
-    // 이미 쓴 토큰은 RSA 키 생성(비싼 작업) 전에 거른다. 같은 토큰을 반복해 보내 CPU 를 쓰게 하는 것을 막는다
+    // 이미 쓴 토큰(저장됨 또는 대기 중)은 RSA 키 생성(비싼 작업) 전에 거른다
     let (already_spent,): (bool,) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM suggestion_spent_tokens WHERE token_digest = $1)",
     )
     .bind(&token_digest)
     .fetch_one(pool)
     .await?;
-    if already_spent {
-        return Err(unusable_post_token());
+    {
+        let mut guard = PENDING.lock().await;
+        let queue = guard.get_or_insert_with(PendingQueue::default);
+        if already_spent || queue.spent.contains(&token_digest) {
+            return Err(unusable_post_token());
+        }
+        if queue.len() >= PENDING_MAX {
+            return Err(queue_full());
+        }
     }
 
     let (vote_pk_der, vote_sk_der) = generate_key().await?;
 
-    let mut tx = pool.begin().await?;
-    // 위 확인과 이 사이에 같은 토큰이 동시에 들어온 경우는 여기서 한 번 더 막는다
-    let spent = sqlx::query(
-        "INSERT INTO suggestion_spent_tokens (token_digest) VALUES ($1) ON CONFLICT DO NOTHING",
-    )
-    .bind(&token_digest)
-    .execute(&mut *tx)
-    .await?;
-    if spent.rows_affected() == 0 {
+    let mut guard = PENDING.lock().await;
+    let queue = guard.get_or_insert_with(PendingQueue::default);
+    // 키를 만드는 사이 같은 토큰이 동시에 들어온 경우를 한 번 더 막는다
+    if !queue.spent.insert(token_digest.clone()) {
         return Err(unusable_post_token());
     }
-    let (id,): (i64,) = sqlx::query_as(
-        "INSERT INTO suggestions (title, content, author_ref, author_digest, vote_pk_der, vote_sk_der) \
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-    )
-    .bind(title)
-    .bind(content)
-    .bind(author_ref)
-    .bind(author_digest)
-    .bind(vote_pk_der)
-    .bind(vote_sk_der)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    let row = sqlx::query_as::<_, SuggestionRow>(&format!("{SUGGESTION_SELECT} WHERE s.id = $1"))
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
-    to_dto(row, Vec::new())
+    queue.posts.push(PendingPost {
+        title,
+        content,
+        author_ref,
+        author_digest,
+        vote_pk_der,
+        vote_sk_der,
+        token_digest,
+    });
+    Ok(queued())
 }
 
 /// DELETE /api/suggestions/{id} — 작성자 토큰을 아는 사람(작성자 본인)만. 관리자도 예외 없음
-pub async fn delete(pool: &PgPool, id: i64, req: &DeleteSuggestionRequest) -> Result<(), AppError> {
+pub async fn delete(
+    pool: &PgPool,
+    id: i64,
+    req: &DeleteSuggestionRequest,
+) -> Result<QueuedResult, AppError> {
     let token = decode_hex(&req.author_token, TOKEN_BYTES, "작성자 토큰")?;
     let stored: Option<(String,)> =
         sqlx::query_as("SELECT author_digest FROM suggestions WHERE id = $1")
@@ -564,24 +763,29 @@ pub async fn delete(pool: &PgPool, id: i64, req: &DeleteSuggestionRequest) -> Re
     if !hash_eq(&sha256_hex(&token), &digest) {
         return Err(AppError::Forbidden);
     }
-    sqlx::query("DELETE FROM suggestions WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(())
+    let mut guard = PENDING.lock().await;
+    let queue = guard.get_or_insert_with(PendingQueue::default);
+    if !queue.deletes.contains(&id) && queue.len() >= PENDING_MAX {
+        return Err(queue_full());
+    }
+    queue.deletes.insert(id);
+    Ok(queued())
 }
 
-async fn vote_count(pool: &PgPool, id: i64) -> Result<i64, AppError> {
-    let (count,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM suggestion_votes WHERE suggestion_id = $1")
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
-    Ok(count)
+/// 공감·취소 요청을 대기열에 넣는다 (같은 공감에 대한 이전 요청은 덮어쓴다)
+async fn queue_vote(id: i64, nullifier: String, voted: bool) -> Result<QueuedResult, AppError> {
+    let mut guard = PENDING.lock().await;
+    let queue = guard.get_or_insert_with(PendingQueue::default);
+    let key = (id, nullifier);
+    if !queue.votes.contains_key(&key) && queue.len() >= PENDING_MAX {
+        return Err(queue_full());
+    }
+    queue.votes.insert(key, voted);
+    Ok(queued())
 }
 
 /// PUT /api/suggestions/{id}/vote — 이 건의 키로 서명된 공감 토큰이 필요하다
-pub async fn vote(pool: &PgPool, id: i64, token: &SignedToken) -> Result<VoteResult, AppError> {
+pub async fn vote(pool: &PgPool, id: i64, token: &SignedToken) -> Result<QueuedResult, AppError> {
     let stored: Option<(Vec<u8>,)> =
         sqlx::query_as("SELECT vote_pk_der FROM suggestions WHERE id = $1")
             .bind(id)
@@ -591,32 +795,31 @@ pub async fn vote(pool: &PgPool, id: i64, token: &SignedToken) -> Result<VoteRes
         return Err(AppError::not_found("건의를 찾을 수 없습니다"));
     };
     let message = verify_token(&parse_pk(&pk_der)?, token)?;
-    sqlx::query(
-        "INSERT INTO suggestion_votes (suggestion_id, nullifier) VALUES ($1, $2) \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(id)
-    .bind(sha256_hex(&message))
-    .execute(pool)
-    .await?;
-    Ok(VoteResult {
-        voted: true,
-        vote_count: vote_count(pool, id).await?,
-    })
+    queue_vote(id, sha256_hex(&message), true).await
 }
 
 /// DELETE /api/suggestions/{id}/vote — 공감 메시지(브라우저 키로만 만들 수 있음)를 아는 사람만
-pub async fn unvote(pool: &PgPool, id: i64, req: &UnvoteRequest) -> Result<VoteResult, AppError> {
+pub async fn unvote(pool: &PgPool, id: i64, req: &UnvoteRequest) -> Result<QueuedResult, AppError> {
     let message = decode_hex(&req.message, TOKEN_BYTES, "토큰")?;
-    sqlx::query("DELETE FROM suggestion_votes WHERE suggestion_id = $1 AND nullifier = $2")
-        .bind(id)
-        .bind(sha256_hex(&message))
-        .execute(pool)
-        .await?;
-    Ok(VoteResult {
-        voted: false,
-        vote_count: vote_count(pool, id).await?,
-    })
+    let nullifier = sha256_hex(&message);
+    // 저장됐거나 대기 중인 공감이 있을 때만 받는다 (아무 값으로 대기열을 채우지 못하게)
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM suggestion_votes WHERE suggestion_id = $1 AND nullifier = $2)",
+    )
+    .bind(id)
+    .bind(&nullifier)
+    .fetch_one(pool)
+    .await?;
+    if !exists {
+        let guard = PENDING.lock().await;
+        let pending_vote = guard
+            .as_ref()
+            .is_some_and(|q| q.votes.get(&(id, nullifier.clone())) == Some(&true));
+        if !pending_vote {
+            return Err(AppError::not_found("취소할 공감이 없습니다"));
+        }
+    }
+    queue_vote(id, nullifier, false).await
 }
 
 #[cfg(test)]
@@ -638,6 +841,30 @@ mod tests {
         assert_eq!(post_key_purpose(previous_month(jan)), "post:2026-12");
         let mar1 = Date::from_calendar_date(2026, Month::March, 1).unwrap();
         assert_eq!(post_key_purpose(previous_month(mar1)), "post:2026-02");
+    }
+
+    #[test]
+    fn next_flush_is_upcoming_top_of_hour() {
+        let now = OffsetDateTime::now_utc();
+        let at = next_flush_at();
+        assert!(at > now && at - now <= time::Duration::HOUR);
+        assert_eq!((at.minute(), at.second(), at.nanosecond()), (0, 0, 0));
+    }
+
+    #[test]
+    fn restore_keeps_newer_vote_request() {
+        let key = (1, "n".to_string());
+        let mut current = PendingQueue::default();
+        // 저장에 실패하는 사이 같은 사람이 공감을 취소했다
+        current.votes.insert(key.clone(), false);
+        let mut failed = PendingQueue::default();
+        failed.votes.insert(key.clone(), true);
+        failed.deletes.insert(7);
+        failed.spent.insert("t".into());
+        current.restore(failed);
+        assert_eq!(current.votes.get(&key), Some(&false));
+        assert!(current.deletes.contains(&7) && current.spent.contains("t"));
+        assert_eq!(current.len(), 2);
     }
 
     #[test]

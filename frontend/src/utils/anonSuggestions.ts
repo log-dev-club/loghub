@@ -7,6 +7,9 @@
  * - 작성 토큰: 로그인 상태로 미리 받아 둔 블라인드 서명 토큰. 건의를 올릴 때 하나씩 쓴다.
  * - 공감 토큰 서명: 건의별로 미리 받아 둔다 (목록을 볼 때마다 모든 건의에 대해 받으므로 받는 것 자체는 의미가 없다).
  *
+ * - 대기 중인 요청: 서버는 익명 쓰기를 다음 정각에 한꺼번에 저장한다. 그 전까지 내 화면에만 반영해 보여 주고,
+ *   서버가 비정상 종료돼 대기 중이던 건의가 사라졌으면 같은 토큰으로 다시 보낸다.
+ *
  * 팀원 참고: 토큰은 "쓰기 직전" 이 아니라 "미리" 받는다. 받는 요청(쿠키 있음)과 쓰는 요청(쿠키 없음)이
  * 시간상 붙어 있으면 운영자가 시각을 맞춰 추측할 여지가 생기기 때문이다.
  */
@@ -20,6 +23,9 @@ import {
 } from '../api/suggestions'
 import type { SignedToken, Suggestion, SuggestionRaw } from '../types'
 
+/** 반영 예정 시각이 이만큼 지나도 목록에 없으면 사라진 것으로 본다 (서버·브라우저 시계 차이 여유) */
+const PENDING_GRACE_MS = 15 * 60 * 1000
+
 /** 쌓아 둘 작성 토큰 최대 개수 (넘치면 오래된 것부터 버린다) */
 const POST_TOKEN_POOL_MAX = 10
 const VOTE_TAG_LEN = 16
@@ -27,6 +33,16 @@ const VOTE_TAG_LEN = 16
 /** 작성 토큰. 서명한 작성 키(월별)를 함께 기억해 만료된 것을 버린다 */
 interface PostToken extends SignedToken {
   key: string
+}
+
+/** 다음 정각에 올라갈 내 건의. 서버가 크래시로 잃어버리면 이 값으로 다시 보낸다 */
+export interface PendingPost {
+  title: string
+  content: string
+  authorRef: string
+  authorDigest: string
+  token: SignedToken
+  publishAt: string
 }
 
 interface Vault {
@@ -37,6 +53,11 @@ interface Vault {
   postTokensFetchedOn?: string
   /** 건의 id → 공감 토큰 서명 (hex) */
   voteSignatures: Record<string, string>
+  pendingPosts: PendingPost[]
+  /** 건의 id → 반영 예정인 내 공감 상태 */
+  pendingVotes: Record<string, { voted: boolean; publishAt: string }>
+  /** 건의 id → 삭제 예정 시각 */
+  pendingDeletes: Record<string, string>
 }
 
 const storageKey = (userId: number) => `loghub.suggestions.v1.${userId}`
@@ -63,13 +84,23 @@ function load(userId: number): Vault {
           postTokens: (parsed.postTokens ?? []).filter((t) => typeof t.key === 'string'),
           postTokensFetchedOn: parsed.postTokensFetchedOn,
           voteSignatures: parsed.voteSignatures ?? {},
+          pendingPosts: parsed.pendingPosts ?? [],
+          pendingVotes: parsed.pendingVotes ?? {},
+          pendingDeletes: parsed.pendingDeletes ?? {},
         }
       }
     }
   } catch {
     // 손상된 값이면 새 키로 시작한다
   }
-  const vault: Vault = { key: toHex(randomBytes(32)), postTokens: [], voteSignatures: {} }
+  const vault: Vault = {
+    key: toHex(randomBytes(32)),
+    postTokens: [],
+    voteSignatures: {},
+    pendingPosts: [],
+    pendingVotes: {},
+    pendingDeletes: {},
+  }
   save(userId, vault)
   return vault
 }
@@ -127,17 +158,95 @@ export function importRecoveryCode(userId: number, code: string): boolean {
 
 // --- 목록 ---
 
-/** 서버 응답에 내 건의·내 공감 여부를 브라우저 키로 계산해 붙인다 */
+/** 서버 응답에 내 건의·내 공감 여부를 브라우저 키로 계산해 붙인다. 반영 대기 중인 내 공감·삭제도 미리 보여 준다 */
 export function decorate(userId: number, items: SuggestionRaw[]): Suggestion[] {
   const vault = load(userId)
-  return items.map((item) => {
-    const digest = toHex(sha256(authorToken(vault, item.authorRef)))
-    const tag = toHex(sha256(voteMessage(vault, item.id))).slice(0, VOTE_TAG_LEN)
-    return {
-      ...item,
-      mine: sameHex(digest, item.authorDigest),
-      voted: item.voteTags.includes(tag),
-    }
+  return items
+    .filter((item) => !vault.pendingDeletes[item.id])
+    .map((item) => {
+      const digest = toHex(sha256(authorToken(vault, item.authorRef)))
+      const serverVoted = item.voteTags.includes(voteTag(vault, item.id))
+      const pending = vault.pendingVotes[item.id]
+      const voted = pending ? pending.voted : serverVoted
+      return {
+        ...item,
+        voteCount: item.voteCount + (voted === serverVoted ? 0 : voted ? 1 : -1),
+        mine: sameHex(digest, item.authorDigest),
+        voted,
+      }
+    })
+}
+
+const voteTag = (vault: Vault, suggestionId: number) =>
+  toHex(sha256(voteMessage(vault, suggestionId))).slice(0, VOTE_TAG_LEN)
+
+const isExpired = (publishAt: string) => Date.now() > Date.parse(publishAt) + PENDING_GRACE_MS
+
+/**
+ * 목록을 받을 때마다 부른다. 반영된 대기 요청은 지우고, 반영 시각이 지나도 목록에 없는 내 건의는
+ * (서버 크래시로 사라진 것이므로) 다시 보낼 목록으로 돌려준다. 공감·삭제는 다시 누르면 되므로 지운다.
+ */
+export function reconcilePending(userId: number, items: SuggestionRaw[]): PendingPost[] {
+  const vault = load(userId)
+  const byId = new Map(items.map((item) => [String(item.id), item]))
+  const refs = new Set(items.map((item) => item.authorRef))
+
+  const resend: PendingPost[] = []
+  const pendingPosts = vault.pendingPosts.filter((p) => {
+    if (refs.has(p.authorRef)) return false
+    if (isExpired(p.publishAt)) resend.push(p)
+    return true
+  })
+  const pendingVotes = Object.fromEntries(
+    Object.entries(vault.pendingVotes).filter(([id, p]) => {
+      const item = byId.get(id)
+      if (!item || isExpired(p.publishAt)) return false
+      return item.voteTags.includes(voteTag(vault, Number(id))) !== p.voted
+    }),
+  )
+  const pendingDeletes = Object.fromEntries(
+    Object.entries(vault.pendingDeletes).filter(
+      ([id, publishAt]) => byId.has(id) && !isExpired(publishAt),
+    ),
+  )
+  save(userId, { ...vault, pendingPosts, pendingVotes, pendingDeletes })
+  return resend
+}
+
+/** 아직 목록에 올라가지 않은 내 건의 */
+export function pendingPosts(userId: number): PendingPost[] {
+  return load(userId).pendingPosts
+}
+
+/** 다시 보낸 건의의 반영 시각을 바꾼다. publishAt 이 null 이면(토큰이 이미 쓰임) 대기 목록에서 지운다 */
+export function updatePendingPost(userId: number, authorRef: string, publishAt: string | null) {
+  const vault = load(userId)
+  save(userId, {
+    ...vault,
+    pendingPosts: vault.pendingPosts.flatMap((p) =>
+      p.authorRef !== authorRef ? [p] : publishAt ? [{ ...p, publishAt }] : [],
+    ),
+  })
+}
+
+export function recordPendingVote(
+  userId: number,
+  suggestionId: number,
+  voted: boolean,
+  publishAt: string,
+) {
+  const vault = load(userId)
+  save(userId, {
+    ...vault,
+    pendingVotes: { ...vault.pendingVotes, [suggestionId]: { voted, publishAt } },
+  })
+}
+
+export function recordPendingDelete(userId: number, suggestionId: number, publishAt: string) {
+  const vault = load(userId)
+  save(userId, {
+    ...vault,
+    pendingDeletes: { ...vault.pendingDeletes, [suggestionId]: publishAt },
   })
 }
 
@@ -237,16 +346,28 @@ export function preparePost(userId: number) {
   if (!stored) return null
   const token: SignedToken = { message: stored.message, signature: stored.signature }
   const authorRef = toHex(randomBytes(16))
+  const digest = toHex(sha256(authorToken(vault, authorRef)))
   return {
     token,
     authorRef,
-    authorDigest: toHex(sha256(authorToken(vault, authorRef))),
+    authorDigest: digest,
     /** 서버가 토큰을 받았으면(성공, 또는 만료·이미 쓴 토큰이라 409) 호출해 목록에서 지운다 */
     consume: () => {
       const latest = load(userId)
       save(userId, {
         ...latest,
         postTokens: latest.postTokens.filter((t) => t.message !== token.message),
+      })
+    },
+    /** 접수됐으면 다음 정각까지 내 화면에 보여 주고, 사라지면 다시 보낼 수 있게 기억한다 */
+    remember: (title: string, content: string, publishAt: string) => {
+      const latest = load(userId)
+      save(userId, {
+        ...latest,
+        pendingPosts: [
+          ...latest.pendingPosts,
+          { title, content, authorRef, authorDigest: digest, token, publishAt },
+        ],
       })
     },
   }

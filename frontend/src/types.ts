@@ -132,7 +132,8 @@ export interface SignedToken {
   signature: string
 }
 
-export interface VoteResult {
-  voted: boolean
-  voteCount: number
+/** 작성·삭제·공감·공감 취소 응답. 익명성을 위해 다음 정각(publishAt)에 한꺼번에 반영된다 */
+export interface QueuedResult {
+  /** RFC 3339 */
+  publishAt: string
 }

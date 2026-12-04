@@ -1,5 +1,5 @@
 import { api, toQuery } from './client'
-import type { SignedToken, SuggestionKeys, SuggestionRaw, VoteResult } from '../types'
+import type { QueuedResult, SignedToken, SuggestionKeys, SuggestionRaw } from '../types'
 
 /**
  * 익명 건의함 API.
@@ -34,6 +34,7 @@ export const requestVoteTokens = (items: { suggestionId: number; blindedMessage:
   )
 
 // --- 익명 (세션 쿠키를 보내지 않음) ---
+// 서버는 검증만 하고 다음 정각에 한꺼번에 저장한다 (202 + publishAt). 저장 순서로 작성자를 알 수 없게 하기 위함
 
 export const createSuggestion = (body: {
   title: string
@@ -41,20 +42,20 @@ export const createSuggestion = (body: {
   authorRef: string
   authorDigest: string
   token: SignedToken
-}) => anon<SuggestionRaw>('/api/suggestions', { method: 'POST', body: JSON.stringify(body) })
+}) => anon<QueuedResult>('/api/suggestions', { method: 'POST', body: JSON.stringify(body) })
 
 /** 작성자 토큰을 아는 사람(작성자 본인)만 삭제할 수 있다 */
 export const deleteSuggestion = (id: number, authorToken: string) =>
-  anon<void>(`/api/suggestions/${id}`, {
+  anon<QueuedResult>(`/api/suggestions/${id}`, {
     method: 'DELETE',
     body: JSON.stringify({ authorToken }),
   })
 
 export const voteSuggestion = (id: number, token: SignedToken) =>
-  anon<VoteResult>(`/api/suggestions/${id}/vote`, { method: 'PUT', body: JSON.stringify(token) })
+  anon<QueuedResult>(`/api/suggestions/${id}/vote`, { method: 'PUT', body: JSON.stringify(token) })
 
 export const unvoteSuggestion = (id: number, message: string) =>
-  anon<VoteResult>(`/api/suggestions/${id}/vote`, {
+  anon<QueuedResult>(`/api/suggestions/${id}/vote`, {
     method: 'DELETE',
     body: JSON.stringify({ message }),
   })

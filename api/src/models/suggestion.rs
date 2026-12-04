@@ -130,10 +130,10 @@ pub struct UnvoteRequest {
     pub message: String,
 }
 
-/// PUT/DELETE /api/suggestions/{id}/vote 응답
+/// 작성·삭제·공감·공감 취소 응답. 익명성을 위해 바로 저장하지 않고 `publish_at`(다음 정각)에 반영한다
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VoteResult {
-    pub voted: bool,
-    pub vote_count: i64,
+pub struct QueuedResult {
+    /// RFC 3339 (UTC)
+    pub publish_at: String,
 }

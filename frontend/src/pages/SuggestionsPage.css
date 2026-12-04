@@ -324,3 +324,10 @@
     flex-direction: column;
   }
 }
+
+/* 다음 정각에 올라갈 내 건의 (나에게만 보임) */
+.suggestion-item--pending {
+  opacity: 0.75;
+  border-left: 3px dashed var(--color-accent-fg);
+  padding-left: 12px;
+}
