@@ -11,6 +11,7 @@ pub mod comments;
 pub mod images;
 pub mod posts;
 pub mod suggestions;
+pub mod tag_vocabulary;
 pub mod tags;
 pub mod users;
 
@@ -28,5 +29,6 @@ pub fn router(state: AppState) -> Router {
         .merge(images::router(max_upload_bytes))
         .merge(tags::router())
         .merge(suggestions::router(&state.config))
+        .merge(tag_vocabulary::router())
         .with_state(state)
 }

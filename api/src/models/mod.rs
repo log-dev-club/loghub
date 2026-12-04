@@ -10,4 +10,5 @@ pub mod image;
 pub mod post;
 pub mod suggestion;
 pub mod tag;
+pub mod tag_vocabulary;
 pub mod user;

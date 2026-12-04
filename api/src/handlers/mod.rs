@@ -8,5 +8,6 @@ pub mod drafts;
 pub mod images;
 pub mod posts;
 pub mod suggestions;
+pub mod tag_vocabulary;
 pub mod tags;
 pub mod users;
