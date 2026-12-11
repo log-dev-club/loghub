@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, matchPath, useLocation, useNavigate } from 'react-router-dom'
 import SearchBar from './SearchBar'
+import NotificationBell from './NotificationBell'
 import logo from '../asset/logo.png'
 import type { UserProfile } from '../types'
 import './Header.css'
@@ -49,6 +50,7 @@ function Header({ query, onQueryChange, user }: HeaderProps) {
           <div className="site-header__side site-header__side--right">
             {user ? (
               <>
+                <NotificationBell />
                 <Link className="site-header__admin-link" to="/suggestions">
                   건의함
                 </Link>

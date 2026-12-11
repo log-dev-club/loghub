@@ -9,6 +9,7 @@ pub mod attachments;
 pub mod auth;
 pub mod comments;
 pub mod images;
+pub mod notifications;
 pub mod posts;
 pub mod suggestions;
 pub mod tag_vocabulary;
@@ -25,6 +26,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin::router())
         .merge(posts::router())
         .merge(comments::router())
+        .merge(notifications::router())
         .merge(attachments::router(max_upload_bytes))
         .merge(images::router(max_upload_bytes))
         .merge(tags::router())

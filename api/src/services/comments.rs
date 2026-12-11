@@ -5,7 +5,7 @@
 
 use sqlx::PgPool;
 
-use super::posts;
+use super::{notifications, posts};
 use crate::{
     error::AppError,
     models::{
@@ -82,6 +82,8 @@ pub async fn create(
 ) -> Result<CommentDto, AppError> {
     posts::owner_id(pool, post_id).await?;
     let content = validate_content(content)?;
+    // 사용자가 답글을 단 바로 그 댓글 (알림용). 저장은 최상위 댓글 아래로 한다
+    let replied_to = parent_id;
     let parent_id = match parent_id {
         Some(id) => Some(resolve_parent(pool, post_id, id).await?),
         None => None,
@@ -93,10 +95,17 @@ pub async fn create(
     )
     .bind(post_id)
     .bind(user_id)
-    .bind(content)
+    .bind(&content)
     .bind(parent_id)
     .fetch_one(pool)
     .await?;
+
+    // 알림 생성이 실패해도 댓글 저장은 실패시키지 않는다 (Discord 알림과 같은 원칙)
+    if let Err(e) =
+        notifications::on_comment_created(pool, id, post_id, user_id, replied_to, &content).await
+    {
+        tracing::warn!(comment_id = id, error = %e, "댓글 알림 생성 실패");
+    }
 
     get_comment(pool, id).await
 }

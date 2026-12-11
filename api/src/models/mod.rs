@@ -7,6 +7,7 @@ pub mod auth;
 pub mod comment;
 pub mod draft;
 pub mod image;
+pub mod notification;
 pub mod post;
 pub mod suggestion;
 pub mod tag;

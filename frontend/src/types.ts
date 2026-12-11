@@ -164,3 +164,20 @@ export interface QueuedResult {
   /** RFC 3339 */
   publishAt: string
 }
+
+/** 알림 종류: 내 글에 댓글 / 내 댓글에 답글 / 나를 @멘션 */
+export type NotificationKind = 'comment' | 'reply' | 'mention'
+
+export interface AppNotification {
+  id: number
+  kind: NotificationKind
+  /** 댓글을 쓴 사람 */
+  actor: Author
+  postId: number
+  postTitle: string
+  commentId: number
+  /** 댓글 앞부분 (최대 80자) */
+  excerpt: string
+  createdAt: string
+  read: boolean
+}

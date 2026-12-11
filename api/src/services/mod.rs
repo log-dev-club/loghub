@@ -8,6 +8,7 @@ pub mod discord;
 pub mod drafts;
 pub mod github;
 pub mod images;
+pub mod notifications;
 pub mod posts;
 pub mod suggestions;
 pub mod tag_suggest;
