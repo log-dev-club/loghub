@@ -140,3 +140,35 @@
   background-color: var(--color-canvas-subtle);
   overflow-x: auto;
 }
+
+/* 코드 블록 언어 선택 (오른쪽 위) */
+.block-editor .editor-code-block {
+  position: relative;
+}
+
+.block-editor .editor-code-block__lang {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  max-width: 140px;
+  border: 1px solid var(--color-border-default);
+  border-radius: 6px;
+  background-color: var(--color-canvas-default);
+  color: var(--color-fg-muted);
+  font-size: 12px;
+  padding: 2px 4px;
+  opacity: 0.6;
+  cursor: pointer;
+}
+
+.block-editor .editor-code-block:hover .editor-code-block__lang,
+.block-editor .editor-code-block__lang:focus {
+  opacity: 1;
+  color: var(--color-fg-default);
+}
+
+/* 언어 선택이 첫 줄 코드를 가리지 않게 위쪽 여백을 둔다 */
+.block-editor .editor-code-block pre {
+  padding-top: 34px;
+}

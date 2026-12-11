@@ -1,7 +1,7 @@
 import { forwardRef, useImperativeHandle } from 'react'
 import type { Editor } from '@tiptap/core'
 import { NodeSelection } from '@tiptap/pm/state'
-import { EditorContent, useEditor } from '@tiptap/react'
+import { EditorContent, ReactNodeViewRenderer, useEditor } from '@tiptap/react'
 import { BubbleMenu } from '@tiptap/react/menus'
 import { migrateMathStrings } from '@tiptap/extension-mathematics'
 import StarterKit from '@tiptap/starter-kit'
@@ -11,18 +11,25 @@ import TaskList from '@tiptap/extension-task-list'
 import TaskItem from '@tiptap/extension-task-item'
 import { TableKit } from '@tiptap/extension-table'
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight'
-import { createLowlight, common } from 'lowlight'
 import { Markdown } from 'tiptap-markdown'
 import type { MarkdownStorage } from 'tiptap-markdown'
 import GlobalDragHandle from 'tiptap-extension-global-drag-handle'
 import { InlineMath, BlockMath } from './mathExtensions'
 import SlashCommand from './SlashCommand'
 import BubbleToolbar from './BubbleToolbar'
+import CodeBlockView from './CodeBlockView'
+import { detectLanguage, lowlight } from './lowlight'
+import { looksLikeCode } from '../../utils/codeDetect'
 import 'highlight.js/styles/github-dark.css'
 import 'katex/dist/katex.min.css'
 import './BlockEditor.css'
 
-const lowlight = createLowlight(common)
+// 코드 블록: 오른쪽 위 언어 선택(저장 시 ```언어 로 남음)을 붙인 React 노드 뷰
+const CodeBlock = CodeBlockLowlight.extend({
+  addNodeView() {
+    return ReactNodeViewRenderer(CodeBlockView)
+  },
+}).configure({ lowlight })
 
 function getMarkdown(editor: Editor | null): string {
   return (editor?.storage as { markdown?: MarkdownStorage } | undefined)?.markdown?.getMarkdown() ?? ''
@@ -60,7 +67,7 @@ const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function Blo
       TaskList,
       TaskItem.configure({ nested: true }),
       TableKit.configure({ table: { resizable: false } }),
-      CodeBlockLowlight.configure({ lowlight }),
+      CodeBlock,
       InlineMath.configure({ katexOptions: { throwOnError: false } }),
       BlockMath.configure({ katexOptions: { throwOnError: false, displayMode: true } }),
       Markdown.configure({ html: false, transformPastedText: true, transformCopiedText: true }),
@@ -71,6 +78,26 @@ const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function Blo
     editorProps: {
       attributes: {
         class: 'tiptap block-editor__content markdown-body',
+      },
+      // 코드 붙여넣기: 마크다운 변환에 맡기면 줄이 문단으로 합쳐지고 들여쓰기가 사라지므로 직접 처리한다
+      handlePaste: (view, event) => {
+        const text = event.clipboardData?.getData('text/plain')
+        if (!text) return false
+        const { state } = view
+        // 코드 블록 안에서는 줄바꿈·들여쓰기를 그대로 넣는다
+        if (state.selection.$from.parent.type.name === 'codeBlock') {
+          view.dispatch(state.tr.insertText(text.replace(/\r\n?/g, '\n')).scrollIntoView())
+          return true
+        }
+        // ``` 로 감싼 마크다운은 기존 마크다운 붙여넣기가 코드 블록으로 바꿔 준다
+        if (text.includes('```') || !looksLikeCode(text)) return false
+        const code = text.replace(/\r\n?/g, '\n').replace(/\n+$/, '')
+        const node = state.schema.nodes.codeBlock.create(
+          { language: detectLanguage(code) },
+          state.schema.text(code),
+        )
+        view.dispatch(state.tr.replaceSelectionWith(node).scrollIntoView())
+        return true
       },
     },
     onCreate: ({ editor }) => {
