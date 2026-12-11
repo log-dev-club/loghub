@@ -88,6 +88,10 @@ async fn main() {
         info!("DISCORD_WEBHOOK_URL 미설정: 게시물 알림을 보내지 않습니다");
     }
 
+    // 익명 건의함: 익명 쓰기를 매시 정각에 섞어서 저장하는 작업 (services/suggestions.rs 참고)
+    services::suggestions::spawn_hourly_flush(pool.clone());
+    let flush_pool = pool.clone();
+
     // 8. 라우터 설정
     let state = AppState {
         pool,
@@ -110,6 +114,36 @@ async fn main() {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("Failed to start the web server");
+
+    // 10. 정상 종료(배포·docker stop) 직전에 아직 저장하지 않은 익명 건의·공감을 저장한다
+    match services::suggestions::flush_pending(&flush_pool).await {
+        Ok(count) => info!("종료 전 익명 건의함 대기열 {count}건 저장"),
+        Err(_) => tracing::error!("종료 전 익명 건의함 대기열 저장 실패"),
+    }
+}
+
+/// Ctrl+C 또는 SIGTERM(docker stop) 을 받으면 끝나는 future
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Failed to listen for Ctrl+C");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("Failed to listen for SIGTERM")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("종료 신호를 받았습니다");
 }

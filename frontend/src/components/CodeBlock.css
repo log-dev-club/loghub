@@ -1,0 +1,49 @@
+/* 글 화면 코드 블록: 언어 이름 + 복사 버튼 바 */
+.markdown-body .code-block {
+  margin: 0 0 16px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 8px;
+  background-color: var(--color-canvas-subtle);
+  overflow: hidden;
+}
+
+.markdown-body .code-block__bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 8px 4px 14px;
+  border-bottom: 1px solid var(--color-border-muted);
+  font-size: 12px;
+  color: var(--color-fg-muted);
+}
+
+.markdown-body .code-block__lang {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.markdown-body .code-block__copy {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-fg-muted);
+  font-size: 12px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.markdown-body .code-block__copy:hover {
+  border-color: var(--color-border-default);
+  color: var(--color-fg-default);
+}
+
+.markdown-body .code-block__copy.is-copied {
+  color: var(--color-success-fg);
+}
+
+/* 바 아래의 pre 는 바깥 상자가 테두리를 그리므로 자기 테두리·여백을 없앤다 */
+.markdown-body .code-block pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
