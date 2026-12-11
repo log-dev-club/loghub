@@ -1,0 +1,152 @@
+.notification-bell {
+  position: relative;
+  margin-right: 8px;
+}
+
+.notification-bell__button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 30px;
+  border: 1px solid var(--color-header-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-header-text);
+  cursor: pointer;
+}
+
+.notification-bell__button:hover {
+  background-color: var(--color-neutral-muted);
+}
+
+.notification-bell__badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background-color: var(--color-danger-fg);
+  color: var(--color-fg-onEmphasis);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 17px;
+  text-align: center;
+}
+
+.notification-bell__panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 200;
+  width: min(360px, calc(100vw - 32px));
+  max-height: 70vh;
+  overflow-y: auto;
+  border: 1px solid var(--color-border-default);
+  border-radius: 8px;
+  background-color: var(--color-canvas-subtle);
+  box-shadow: 0 8px 24px rgba(1, 4, 9, 0.6);
+}
+
+.notification-bell__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--color-border-muted);
+  font-size: 13px;
+  color: var(--color-fg-default);
+}
+
+.notification-bell__head button {
+  border: none;
+  background: none;
+  color: var(--color-accent-fg);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.notification-bell__head button:disabled {
+  color: var(--color-fg-subtle);
+  cursor: default;
+}
+
+.notification-bell__empty {
+  margin: 0;
+  padding: 20px 12px;
+  font-size: 13px;
+  color: var(--color-fg-muted);
+}
+
+.notification-bell__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.notification-bell__item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 10px 12px 10px 20px;
+  border: none;
+  border-bottom: 1px solid var(--color-border-muted);
+  background: none;
+  text-align: left;
+  font-size: 13px;
+  color: var(--color-fg-muted);
+  cursor: pointer;
+  position: relative;
+}
+
+.notification-bell__item:hover {
+  background-color: var(--color-neutral-muted);
+}
+
+/* 안 읽은 알림: 왼쪽 파란 점 + 밝은 글자 */
+.notification-bell__item.is-unread {
+  color: var(--color-fg-default);
+}
+
+.notification-bell__item.is-unread::before {
+  content: '';
+  position: absolute;
+  left: 8px;
+  top: 15px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--color-accent-fg);
+}
+
+.notification-bell__message strong {
+  color: var(--color-fg-default);
+}
+
+.notification-bell__excerpt {
+  overflow-wrap: anywhere;
+}
+
+.notification-bell__meta {
+  font-size: 12px;
+  color: var(--color-fg-subtle);
+}
+
+/* 좁은 화면에서는 종 버튼 기준으로 펼치면 화면 왼쪽 밖으로 잘리므로, 헤더 아래 화면 폭에 맞춰 띄운다 */
+@media (max-width: 480px) {
+  .notification-bell {
+    margin-right: 4px;
+  }
+
+  .notification-bell__panel {
+    position: fixed;
+    top: calc(var(--header-height) + 4px);
+    left: 16px;
+    right: 16px;
+    width: auto;
+  }
+}

@@ -82,6 +82,12 @@
   height: 132px;
 }
 
+/* 검색창이 없는 화면(게시물 상세)은 헤더 높이만큼만 차지 */
+.site-header-group.no-search,
+.site-header-spacer.no-search {
+  height: 64px;
+}
+
 .site-header__nickname {
   margin-left: 6px;
   font-size: 13px;
@@ -109,6 +115,7 @@
 
 .site-header__admin-link {
   font-size: 13px;
+  white-space: nowrap;
   color: var(--color-header-text);
   border: 1px solid var(--color-header-border);
   border-radius: 6px;
@@ -126,4 +133,13 @@
   width: auto;
   padding: 0 8px;
   border-radius: 16px;
+}
+
+/* 좁은 화면에서 건의함·관리자 버튼이 글자 단위로 줄바꿈되지 않도록 간격을 줄인다 */
+@media (max-width: 480px) {
+  .site-header__admin-link {
+    font-size: 12px;
+    padding: 3px 7px;
+    margin-right: 4px;
+  }
 }
